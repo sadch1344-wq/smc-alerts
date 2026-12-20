@@ -16,7 +16,7 @@ COMPLETED higher-timeframe bars are used at each step (no lookahead).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import List, Optional
 
@@ -91,6 +91,10 @@ class Signal:
     target: float
     zone: Zone
     swept_level: float
+    touch_ts: Optional[pd.Timestamp] = None
+    sweep_ts: Optional[pd.Timestamp] = None
+    sweep_low: Optional[float] = None
+    shift_ref: Optional[float] = None
 
 
 class Bias(Enum):
@@ -308,7 +312,9 @@ class SweepShiftDetector:
                 if risk <= 0:
                     return None
                 self.state = State.DONE
-                return Signal(ltf.index[i], "buy", entry, stop, entry + cfg.rr * risk, z, self.level)
+                return Signal(ltf.index[i], "buy", entry, stop, entry + cfg.rr * risk, z, self.level,
+                              touch_ts=ltf.index[self.start], sweep_ts=ltf.index[self.sweep_pos],
+                              sweep_low=self.sweep_low, shift_ref=ref[-1].price)
         return None
 
 
@@ -371,6 +377,13 @@ def run(ltf: pd.DataFrame, cfg: Config) -> List[Signal]:
             s.direction = "sell"
             s.entry, s.stop, s.target = -s.entry, -s.stop, -s.target
             s.swept_level = -s.swept_level
+            if s.sweep_low is not None:
+                s.sweep_low = -s.sweep_low
+            if s.shift_ref is not None:
+                s.shift_ref = -s.shift_ref
+            z = s.zone
+            s.zone = replace(z, bottom=-z.top, top=-z.bottom,
+                             notes=[n.replace("equal lows below zone", "equal highs above zone") for n in z.notes])
     return signals
 
 

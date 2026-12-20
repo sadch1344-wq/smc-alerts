@@ -23,7 +23,7 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import pandas as pd
 import requests
@@ -50,17 +50,32 @@ def load_env(path: str = ".env") -> None:
             os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
-def send_telegram(text: str, dry_run: bool = False) -> bool:
+def send_telegram(text: str, dry_run: bool = False, photo: Optional[bytes] = None) -> bool:
+    """Sends text, or a chart photo with the text as caption (falls back to text-only)."""
     if dry_run:
-        print("----- DRY RUN (not sent) -----\n" + text + "\n------------------------------")
+        print("----- DRY RUN (not sent) -----\n" + text)
+        if photo:
+            Path("dry_run_chart.png").write_bytes(photo)
+            print("(chart image saved to dry_run_chart.png)")
+        print("------------------------------")
         return True
     token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat:
         log("ERROR: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID missing (.env file?)")
         return False
+    base = f"https://api.telegram.org/bot{token}"
     try:
-        r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                          data={"chat_id": chat, "text": text}, timeout=20)
+        if photo:
+            caption_ok = len(text) <= 1000          # Telegram caption limit is 1024
+            r = requests.post(f"{base}/sendPhoto",
+                              data={"chat_id": chat, **({"caption": text} if caption_ok else {})},
+                              files={"photo": ("chart.png", photo, "image/png")}, timeout=40)
+            if r.ok:
+                if caption_ok:
+                    return True
+                return requests.post(f"{base}/sendMessage", data={"chat_id": chat, "text": text}, timeout=20).ok
+            log(f"sendPhoto failed ({r.status_code}), sending text only")
+        r = requests.post(f"{base}/sendMessage", data={"chat_id": chat, "text": text}, timeout=20)
         if not r.ok:
             log(f"Telegram error {r.status_code}: {r.text[:200]}")
         return r.ok
@@ -114,7 +129,7 @@ def format_signal(sig: Signal, symbol: str, cfg: Config) -> str:
 
 
 def scan(df: pd.DataFrame, symbol: str, directions: List[str], state: dict,
-         dry_run: bool, max_age_bars: int = 2, rr: float = 2.0) -> int:
+         dry_run: bool, max_age_bars: int = 2, rr: float = 2.0, with_chart: bool = True) -> int:
     """Run strategy on df; send alerts for fresh, not-yet-sent signals. Returns number sent."""
     sent = 0
     newest_allowed = df.index[-1] - (max_age_bars - 1) * TF
@@ -126,7 +141,14 @@ def scan(df: pd.DataFrame, symbol: str, directions: List[str], state: dict,
             key = f"{symbol}|{sig.direction}|{sig.ts.isoformat()}"
             if key in state:
                 continue
-            if send_telegram(format_signal(sig, symbol, cfg), dry_run):
+            photo = None
+            if with_chart:
+                try:
+                    from chart_image import make_chart
+                    photo = make_chart(df, sig, symbol)
+                except Exception as e:      # chart problems must never block the alert
+                    log(f"chart skipped: {e}")
+            if send_telegram(format_signal(sig, symbol, cfg), dry_run, photo):
                 state[key] = 1
                 sent += 1
                 log(f"ALERT sent: {key}")
@@ -150,6 +172,7 @@ def main() -> None:
     p.add_argument("--rr", type=float, default=2.0)
     p.add_argument("--lookback-days", type=int, default=50)
     p.add_argument("--max-age-bars", type=int, default=2, help="accept signals up to N bars old (use 3 on cloud cron)")
+    p.add_argument("--no-chart", action="store_true", help="send text only (no chart image)")
     p.add_argument("--once", action="store_true", help="scan one time and exit")
     p.add_argument("--dry-run", action="store_true", help="print alerts instead of sending")
     p.add_argument("--test", action="store_true", help="send a Telegram test message and exit")
@@ -176,7 +199,8 @@ def main() -> None:
         for sym in symbols:
             try:
                 df = fetch(a.source, sym, a.lookback_days)
-                n = scan(df, sym, dirs, state, a.dry_run, max_age_bars=a.max_age_bars, rr=a.rr)
+                n = scan(df, sym, dirs, state, a.dry_run, max_age_bars=a.max_age_bars, rr=a.rr,
+                          with_chart=not a.no_chart)
                 save_state(state)
                 fails[sym] = 0
                 log(f"{sym}: scanned {len(df)} bars, last closed {df.index[-1]:%Y-%m-%d %H:%M}, new alerts: {n}")
