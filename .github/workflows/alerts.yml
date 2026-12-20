@@ -1,0 +1,54 @@
+name: smc-alerts
+
+on:
+  schedule:
+    # a few minutes after every 15m candle closes (GitHub may delay cron by several minutes)
+    - cron: "2,17,32,47 * * * *"
+  workflow_dispatch:
+    inputs:
+      send_test:
+        description: "Send a Telegram test message"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: smc-alerts
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Telegram test message (manual runs only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.send_test }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python live_alerts.py --test
+
+      - name: Scan and send Telegram alerts (alerts only, no trading)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python live_alerts.py --once --source binance --symbols BTCUSDT --direction buy --max-age-bars 3
+
+      - name: Save sent-signals state
+        run: |
+          git config user.name "smc-bot"
+          git config user.email "smc-bot@users.noreply.github.com"
+          if [ -f sent_signals.json ]; then git add sent_signals.json; fi
+          git diff --cached --quiet || (git commit -m "update sent signals" && git push)
