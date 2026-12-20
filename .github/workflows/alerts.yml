@@ -51,4 +51,10 @@ jobs:
           git config user.name "smc-bot"
           git config user.email "smc-bot@users.noreply.github.com"
           if [ -f sent_signals.json ]; then git add sent_signals.json; fi
-          git diff --cached --quiet || (git commit -m "update sent signals" && git push)
+          if ! git diff --cached --quiet; then
+            git commit -m "update sent signals"
+            for i in 1 2 3 4; do
+              git pull --rebase -X theirs origin main && git push && break
+              echo "push retry $i"; sleep 5
+            done
+          fi
