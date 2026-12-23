@@ -14,6 +14,14 @@ on:
         description: "Send the digest again even if this bar was already sent"
         type: boolean
         default: false
+      charts:
+        description: "Charts: signals = only on signal days, all = overview every time, none"
+        type: choice
+        options:
+          - signals
+          - all
+          - none
+        default: signals
 
 permissions:
   contents: write
@@ -34,15 +42,18 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install pandas numpy requests
+        run: pip install pandas numpy requests matplotlib
 
       - name: Daily trend digest (alerts only, no trading)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FORCE: ${{ inputs.force }}
+          CHARTS: ${{ inputs.charts }}
         run: |
-          if [ "$FORCE" = "true" ]; then python trend_alerts.py --force; else python trend_alerts.py; fi
+          ARGS="--charts ${CHARTS:-signals}"
+          if [ "$FORCE" = "true" ]; then ARGS="$ARGS --force"; fi
+          python trend_alerts.py $ARGS
 
       - name: Save state
         run: |
