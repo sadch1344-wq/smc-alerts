@@ -28,6 +28,7 @@ import os
 import re
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -125,7 +126,10 @@ def fetch_daily(symbol: str, csv_pattern: str = "") -> pd.DataFrame:
 def analyze(df: pd.DataFrame, symbol: str, p: Params) -> dict:
     trades, st = donchian_trades(df, symbol, p, live=True)
     last, close = df.index[-1], float(df["close"].iloc[-1])
-    res = dict(symbol=symbol, date=last, close=close,
+    h_, l_, c_ = (df[k].values for k in ("high", "low", "close"))
+    pc_ = np.r_[c_[0], c_[:-1]]
+    tr_ = np.maximum(h_ - l_, np.maximum(np.abs(h_ - pc_), np.abs(l_ - pc_)))
+    res = dict(symbol=symbol, date=last, close=close, atr=float(tr_[-p.atr_n:].mean()), stop_atr=p.stop_atr,
                long_trigger=float(df["high"].iloc[-p.entry_n:].max()),
                short_trigger=float(df["low"].iloc[-p.entry_n:].min()),
                stopped=[t for t in trades if t["exit_ts"] == last and t["reason"] == "STOP"],
@@ -194,12 +198,20 @@ def build_digest(results: list, errors: list, follow) -> str:
         if q and not r["exit"]:
             long_ = q["dir"] == "LONG"
             if is_mine(q, follow):
-                openpos.append(f"{'🔺' if long_ else '🔻'} {code(s)} {q['dir']} <b>{q['now_r']:+.1f}R</b> | SL {code(fp(q['stop']))} "
-                               f"| exit if close {'&lt;' if long_ else '&gt;'} {code(fp(q['exit_level']))}")
+                d_ = 1 if long_ else -1
+                risk_ = abs(q["entry"] - q["stop"])
+                openpos.append(f"{'🔺' if long_ else '🔻'} {code(s)} {q['dir']} <b>{q['now_r']:+.1f}R</b> | entry {code(fp(q['entry']))}\n"
+                               f"   SL {code(fp(q['stop']))} • TP ref 2R {code(fp(q['entry'] + d_ * 2 * risk_))} • "
+                               f"3R {code(fp(q['entry'] + d_ * 3 * risk_))}\n"
+                               f"   Exit if close {'below' if long_ else 'above'} {code(fp(q['exit_level']))}")
             else:
                 old.append(f"{'🔺' if long_ else '🔻'} {code(s)} {q['dir']} {q['now_r']:+.1f}R (since {q['since']:%d %b})")
         if not q and not r["enter"]:
-            waiting.append(f"{code(s)} {fp(r['close'])}   ▲ {code(fp(r['long_trigger']))}   ▼ {code(fp(r['short_trigger']))}")
+            risk_ = r["stop_atr"] * r["atr"]
+            up, dn = r["long_trigger"], r["short_trigger"]
+            waiting.append(f"{code(s)} {fp(r['close'])}\n"
+                           f"   ▲ buy above {code(fp(up))} → SL ≈ {code(fp(up - risk_))} • TP 2R ≈ {code(fp(up + 2 * risk_))}\n"
+                           f"   ▼ sell below {code(fp(dn))} → SL ≈ {code(fp(dn + risk_))} • TP 2R ≈ {code(fp(dn - 2 * risk_))}")
 
     out = [f"📊 <b>TREND DAILY</b> • {day:%d %b %Y}",
            "<i>Daily candle closed • paper trading • alerts only</i>", ""]
@@ -207,7 +219,8 @@ def build_digest(results: list, errors: list, follow) -> str:
     if openpos:
         out += ["", "📌 <b>Your open positions</b>"] + openpos
     if waiting:
-        out += ["", "⏳ <b>Waiting</b>  (▲ buy above • ▼ sell below, on a daily close)"] + waiting
+        out += ["", "⏳ <b>Waiting</b>  (a daily close beyond a level = signal)",
+                "<i>SL / TP shown are estimates if the level breaks (SL = 2 ATR, TP = reference only)</i>"] + waiting
     if old:
         out += ["", f"📎 <b>Model only</b> (opened before {follow:%d %b %Y}, not yours - ignore)"] + old
     if stale:
