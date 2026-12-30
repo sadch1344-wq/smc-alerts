@@ -37,6 +37,10 @@ from trend_backtest import Params, donchian_trades
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "ADAUSDT", "LTCUSDT"]
 STATE = Path("trend_state.json")
 REPLAY_START = "2022-01-01"
+BIAS_DAYS = 100        # trend bias = close vs this many days average
+BIAS_BAND = 0.03       # within +-3% of the average = neutral
+BIAS_ICON = {"BULL": "🟢", "BEAR": "🔴", "NEUTRAL": "🟠"}
+BIAS_WORD = {"BULL": "bullish", "BEAR": "bearish", "NEUTRAL": "neutral"}
 
 
 # ------------------------------------------------------------------ utils --- #
@@ -91,14 +95,16 @@ def _post(method: str, data: dict, files: dict | None = None) -> bool:
     return r.ok
 
 
-def send_text(text: str, dry_run: bool) -> bool:
+def send_text(text: str, dry_run: bool, silent: bool = False) -> bool:
     if dry_run:
-        print("----- DRY RUN (not sent) -----\n" + plain(text) + "\n------------------------------")
+        tag = "silent notification" if silent else "normal notification"
+        print(f"----- DRY RUN (not sent, would be a {tag}) -----\n" + plain(text) + "\n------------------------------")
         return True
-    if _post("sendMessage", {"text": text, "parse_mode": "HTML", "disable_web_page_preview": "true"}):
+    extra = {"disable_notification": "true"} if silent else {}
+    if _post("sendMessage", {"text": text, "parse_mode": "HTML", "disable_web_page_preview": "true", **extra}):
         return True
     log("HTML message failed - retrying as plain text")
-    return _post("sendMessage", {"text": plain(text)})
+    return _post("sendMessage", {"text": plain(text), **extra})
 
 
 def send_photo(png: bytes, caption: str, name: str, dry_run: bool) -> bool:
@@ -134,6 +140,13 @@ def analyze(df: pd.DataFrame, symbol: str, p: Params) -> dict:
                short_trigger=float(df["low"].iloc[-p.entry_n:].min()),
                stopped=[t for t in trades if t["exit_ts"] == last and t["reason"] == "STOP"],
                pos=None, enter=None, exit=bool(st["pending_exit"]))
+    if len(df) >= BIAS_DAYS:
+        sma = float(df["close"].iloc[-BIAS_DAYS:].mean())
+        pct = close / sma - 1
+        res["bias"] = dict(label="BULL" if pct > BIAS_BAND else "BEAR" if pct < -BIAS_BAND else "NEUTRAL",
+                           pct=float(pct * 100), sma=sma)
+    else:
+        res["bias"] = None
     if st["pos"] != 0:
         d = st["pos"]
         lvl = float(df["low"].iloc[-p.exit_n:].min()) if d > 0 else float(df["high"].iloc[-p.exit_n:].max())
@@ -164,6 +177,45 @@ def actionable(r: dict, follow) -> bool:
         any(t["entry_ts"] >= follow for t in r["stopped"])
 
 
+def bias_str(r: dict) -> str:
+    b = r.get("bias")
+    return "" if not b else f"{BIAS_ICON[b['label']]} {BIAS_WORD[b['label']]} ({b['pct']:+.0f}% vs 100d avg)"
+
+
+def market_line(results: list) -> str:
+    labels = [r["bias"]["label"] for r in results if r.get("bias")]
+    n = len(labels)
+    if not n:
+        return ""
+    bull, bear, neu = labels.count("BULL"), labels.count("BEAR"), labels.count("NEUTRAL")
+    need = -(-2 * n // 3)                              # two thirds, rounded up (4 of 6)
+    if bear >= need:
+        icon, word, detail = "🔴", "Bearish", f"{bear} of {n} coins below the 100-day average"
+    elif bull >= need:
+        icon, word, detail = "🟢", "Bullish", f"{bull} of {n} coins above the 100-day average"
+    else:
+        icon, word, detail = "🟠", "Mixed", f"{bull} bullish • {bear} bearish • {neu} neutral"
+    return f"🧭 <b>Market bias:</b> {icon} {word} ({detail})"
+
+
+def headline(results: list, follow, day) -> str:
+    n_sig = sum(bool(r["enter"]) for r in results)
+    n_exit = sum(bool(r["exit"] and is_mine(r["pos"], follow)) for r in results)
+    n_stop = sum(sum(1 for t in r["stopped"] if t["entry_ts"] >= follow) for r in results)
+    items = []
+    if n_sig:
+        items.append(("✅", f"{n_sig} NEW SIGNAL{'S' if n_sig > 1 else ''}"))
+    if n_exit:
+        items.append(("🚪", f"{n_exit} EXIT{'S' if n_exit > 1 else ''}"))
+    if n_stop:
+        items.append(("🛑", f"{n_stop} STOP HIT{'S' if n_stop > 1 else ''}"))
+    if not items:
+        return f"😴 <b>TREND DAILY</b> • {day:%d %b} • nothing to do"
+    text = " • ".join((f"{ic} " if i else "") + t for i, (ic, t) in enumerate(items))
+    suffix = "action needed" if (n_sig or n_exit) else "log it in Excel"
+    return f"{items[0][0]} <b>TREND DAILY</b> • {day:%d %b} • {text} - {suffix}"
+
+
 def build_digest(results: list, errors: list, follow) -> str:
     day = max(r["date"] for r in results)
     acts, openpos, old, waiting, stale = [], [], [], [], []
@@ -173,12 +225,16 @@ def build_digest(results: list, errors: list, follow) -> str:
         if r["enter"]:
             e = r["enter"]
             buy = e["dir"] == "LONG"
+            b = r.get("bias")
+            counter = bool(b) and ((buy and b["label"] == "BEAR") or (not buy and b["label"] == "BULL"))
             acts.append(
                 f"{'🟢' if buy else '🔴'} <b>NEW {'BUY' if buy else 'SELL'}</b>  {code(s)}\n"
                 f"   Entry: next open (ref {code(fp(r['close']))})\n"
                 f"   SL: {code(fp(e['stop']))} ({_pct(e['stop'], r['close'])})\n"
                 f"   TP ref: 2R {code(fp(e['tp2']))} • 3R {code(fp(e['tp3']))}\n"
-                f"   Exit line: {code(fp(e['exit_line']))} (close {'below' if buy else 'above'} it = exit)")
+                f"   Exit line: {code(fp(e['exit_line']))} (close {'below' if buy else 'above'} it = exit)"
+                + (f"\n   Bias: {bias_str(r)}" if b else "")
+                + ("\n   ⚠️ <b>Against bias</b> (counter-trend)" if counter else ""))
         if r["exit"] and q:
             if is_mine(q, follow):
                 acts.append(
@@ -200,22 +256,27 @@ def build_digest(results: list, errors: list, follow) -> str:
             if is_mine(q, follow):
                 d_ = 1 if long_ else -1
                 risk_ = abs(q["entry"] - q["stop"])
-                openpos.append(f"{'🔺' if long_ else '🔻'} {code(s)} {q['dir']} <b>{q['now_r']:+.1f}R</b> | entry {code(fp(q['entry']))}\n"
+                openpos.append(f"{'🟢' if long_ else '🔴'} {code(s)} {q['dir']} <b>{q['now_r']:+.1f}R</b> | entry {code(fp(q['entry']))}\n"
                                f"   SL {code(fp(q['stop']))} • TP ref 2R {code(fp(q['entry'] + d_ * 2 * risk_))} • "
                                f"3R {code(fp(q['entry'] + d_ * 3 * risk_))}\n"
-                               f"   Exit if close {'below' if long_ else 'above'} {code(fp(q['exit_level']))}")
+                               f"   Exit if close {'below' if long_ else 'above'} {code(fp(q['exit_level']))}"
+                               + (f"\n   Bias: {bias_str(r)}" if r.get("bias") else ""))
             else:
-                old.append(f"{'🔺' if long_ else '🔻'} {code(s)} {q['dir']} {q['now_r']:+.1f}R (since {q['since']:%d %b})")
+                old.append(f"{'🟢' if long_ else '🔴'} {code(s)} {q['dir']} {q['now_r']:+.1f}R (since {q['since']:%d %b})")
         if not q and not r["enter"]:
             risk_ = r["stop_atr"] * r["atr"]
             up, dn = r["long_trigger"], r["short_trigger"]
-            waiting.append(f"{code(s)} {fp(r['close'])}\n"
-                           f"   ▲ buy above {code(fp(up))} → SL ≈ {code(fp(up - risk_))} • TP 2R ≈ {code(fp(up + 2 * risk_))}\n"
-                           f"   ▼ sell below {code(fp(dn))} → SL ≈ {code(fp(dn + risk_))} • TP 2R ≈ {code(fp(dn - 2 * risk_))}")
+            bs = bias_str(r)
+            waiting.append(f"{code(s)} {fp(r['close'])}" + (f" • {bs}" if bs else "") + "\n"
+                           f"   🟢 buy above {code(fp(up))} → SL ≈ {code(fp(up - risk_))} • TP 2R ≈ {code(fp(up + 2 * risk_))}\n"
+                           f"   🔴 sell below {code(fp(dn))} → SL ≈ {code(fp(dn + risk_))} • TP 2R ≈ {code(fp(dn - 2 * risk_))}")
 
-    out = [f"📊 <b>TREND DAILY</b> • {day:%d %b %Y}",
-           "<i>Daily candle closed • paper trading • alerts only</i>", ""]
-    out += ["\n\n".join(acts)] if acts else ["✅ <b>No new trades today</b> - nothing to do."]
+    out = [headline(results, follow, day), "<i>Daily candle closed • paper trading • alerts only</i>"]
+    ml = market_line(results)
+    if ml:
+        out += ["", ml]
+    if acts:
+        out += ["", "\n\n".join(acts)]
     if openpos:
         out += ["", "📌 <b>Your open positions</b>"] + openpos
     if waiting:
@@ -227,7 +288,9 @@ def build_digest(results: list, errors: list, follow) -> str:
         out += ["", "⚠️ Old data for: " + esc(", ".join(stale))]
     if errors:
         out += ["", "⚠️ Data problem: " + esc(", ".join(errors))]
-    out += ["", f"<i>Following since {follow:%d %b %Y}. Act only on NEW and EXIT lines at the top. Not financial advice.</i>"]
+    out += ["", f"<i>Following since {follow:%d %b %Y}. Act only on NEW and EXIT lines at the top. "
+                f"Bias = close vs 100-day average (±3% = neutral): information only, it does not filter signals. "
+                f"Not financial advice.</i>"]
     return "\n".join(out)
 
 
@@ -238,7 +301,8 @@ def chart_caption(r: dict) -> str:
         buy = e["dir"] == "LONG"
         return (f"{'🟢' if buy else '🔴'} <b>NEW {'BUY' if buy else 'SELL'} {esc(s)}</b>\n"
                 f"Entry ref {code(fp(r['close']))} • SL {code(fp(e['stop']))} ({_pct(e['stop'], r['close'])})\n"
-                f"TP ref 2R {code(fp(e['tp2']))} • 3R {code(fp(e['tp3']))}\nExit line {code(fp(e['exit_line']))}")
+                f"TP ref 2R {code(fp(e['tp2']))} • 3R {code(fp(e['tp3']))}\nExit line {code(fp(e['exit_line']))}"
+                + (f"\nBias: {bias_str(r)}" if r.get("bias") else ""))
     if r["exit"] and r["pos"]:
         q = r["pos"]
         return f"🚪 <b>EXIT {esc(s)}</b> ({q['dir']}) • now <b>{q['now_r']:+.1f}R</b>\nEntry {code(fp(q['entry']))} • close at next open"
@@ -259,6 +323,8 @@ def main() -> None:
                          "all = overview every day + signal charts | actions = signal charts only | none")
     ap.add_argument("--follow-from", default="2026-12-21",
                     help="date you started following the bot; positions opened earlier are shown as model-only")
+    ap.add_argument("--quiet-notify", choices=["silent", "normal"], default="silent",
+                    help="notification on days with nothing to do: silent (no sound) or normal")
     ap.add_argument("--theme", choices=["dark", "light"], default="dark")
     ap.add_argument("--csv-pattern", default="", help="offline test, e.g. daily_{symbol}.csv")
     a = ap.parse_args()
@@ -287,13 +353,14 @@ def main() -> None:
         log(f"Digest for bar {key} was already sent - skipping.")
         return
 
-    if not send_text(build_digest(results, errors, follow), a.dry_run):
+    has_signal = any(actionable(r, follow) for r in results)
+    silent = (not has_signal) and a.quiet_notify == "silent"
+    if not send_text(build_digest(results, errors, follow), a.dry_run, silent):
         raise SystemExit(1)
     if not a.dry_run:
         STATE.write_text(json.dumps({"last_bar": key}))      # text is out: never send this bar twice
         log(f"Digest for bar {key} sent.")
 
-    has_signal = any(actionable(r, follow) for r in results)
     want_charts = a.charts == "all" or (a.charts in ("signals", "actions") and has_signal)
     if want_charts:
         try:
